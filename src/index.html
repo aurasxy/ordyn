@@ -650,6 +650,14 @@
     .drop-items-preview-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }
     .drop-items-preview-more { color: var(--text-muted); font-size: var(--text-xs); }
     .drop-count-delivered { color: var(--cyan); }
+    .drop-count-raffle { color: #f59e0b; font-weight: 700; }
+    .drop-badge-raffle { display: inline-block; font-size: 10px; font-weight: 800; letter-spacing: 0.5px; text-transform: uppercase; color: #1a1205; background: linear-gradient(135deg, #fbbf24, #f59e0b); padding: 3px 9px; border-radius: var(--radius-sm); box-shadow: 0 1px 6px rgba(245,158,11,0.45); margin: 0 0 10px; }
+    .drop-card.has-raffle-win { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245,158,11,0.35), var(--shadow-sm); }
+    .drop-card.has-raffle-win:hover { border-color: #fbbf24; }
+    .order-card.raffle-win { border-left: 3px solid #f59e0b; }
+    .order-status.raffle-win { background: rgba(245,158,11,0.18); color: #f59e0b; }
+    .recent-order-status.raffle-win { background: rgba(245,158,11,0.18); color: #f59e0b; }
+    .item-modal-order-status.raffle-win { background: rgba(245,158,11,0.18); color: #f59e0b; }
     .drop-accounts { font-size: var(--text-xs); color: var(--text-muted); margin-bottom: 8px; }
     .section { margin-bottom: 28px; }
     .section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-4); flex-wrap: wrap; gap: var(--space-3); }
@@ -5556,6 +5564,58 @@
               </div>
             </div>
           </div>
+
+          <!-- JInbox Hub card -->
+          <div class="card" style="margin-top:var(--space-6);">
+            <div class="card-header">
+              <div class="card-title">
+                JInbox Hub
+                <span id="jinboxHeaderStatus" style="color:var(--text-muted);font-weight:400;font-size:12px;margin-left:8px;"></span>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <span style="font-size:13px;color:var(--text-secondary);">Enable</span>
+                <input type="checkbox" id="jinboxEnabledToggle" onchange="jinboxToggleEnabled(this.checked)" style="cursor:pointer;">
+              </label>
+            </div>
+            <div class="card-body">
+              <p style="color:var(--text-muted);font-size:13px;margin:0 0 14px;">
+                JInbox is your self-hosted Outlook inbox hub — one HTTP call pulls order emails from
+                ALL connected mailboxes (no per-account IMAP). On this PC it auto-links to
+                <code>http://127.0.0.1:8422</code>. <b>Sync recent</b> uses a server-managed cursor, so you
+                never set dates — it only pulls what's new since last sync (max 30-day window).
+              </p>
+              <div class="form-group">
+                <label class="form-label">JInbox URL</label>
+                <input type="text" class="form-input" id="jinboxUrlInput" placeholder="http://127.0.0.1:8422">
+              </div>
+              <div class="form-group">
+                <label class="form-label">API Key <span style="color:var(--text-muted);font-weight:400;">(JInbox → Settings → Hub connection; blank on same PC)</span></label>
+                <input type="password" class="form-input" id="jinboxKeyInput" placeholder="jbx_…">
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <button class="btn btn-success" onclick="jinboxSave()">Save</button>
+                <button class="btn btn-outline" onclick="jinboxTest()">Test connection</button>
+                <button class="btn btn-primary" onclick="jinboxSyncRecent()">Sync recent</button>
+                <button class="btn btn-secondary" onclick="jinboxFullSync()" title="Re-scan the full last 30 days (ignores the cursor)">Full 30-day sync</button>
+                <span id="jinboxStatusText" style="color:var(--text-muted);font-size:12px;margin-left:8px;"></span>
+              </div>
+              <hr style="border:none;border-top:1px solid var(--border);margin:18px 0;">
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <div style="font-size:13px;color:var(--text-primary);font-weight:600;">Auto-sync</div>
+                  <div style="font-size:11px;color:var(--text-muted);">Pulls new mail on this interval so orders stay current without opening SOLUS.</div>
+                </div>
+                <select id="jinboxAutoSyncSelect" class="form-input" style="width:140px;" onchange="jinboxUpdateAutoSync(this.value)">
+                  <option value="0">Off</option>
+                  <option value="15">Every 15 min</option>
+                  <option value="30">Every 30 min</option>
+                  <option value="60">Every 1 hour</option>
+                  <option value="240">Every 4 hours</option>
+                </select>
+                <span id="jinboxLastSyncText" style="font-size:11px;color:var(--text-muted);"></span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -8722,6 +8782,7 @@ async function loadData() {
   initDashboardLayout();
   await loadInventory();
   if (document.getElementById('aycdApiKeyInput')) aycdLoadConfig();
+  if (document.getElementById('jinboxUrlInput')) jinboxLoadConfig();
   maybeShowAycdMigrationBanner();
 }
 
@@ -9488,6 +9549,59 @@ async function aycdToggleEnabled(checked) {
   }
 }
 
+// ── JInbox Hub helpers (self-hosted outlook inbox; one HTTP source for all mailboxes) ──
+function _jinboxStatus(msg, kind) {
+  const s = $('jinboxStatusText');
+  if (!s) return;
+  s.textContent = msg || '';
+  s.style.color = kind === 'ok' ? '#10b981' : kind === 'err' ? '#ef4444' : 'var(--text-muted)';
+}
+async function jinboxLoadConfig() {
+  try {
+    const c = await window.api.jinboxGetConfig();
+    if (!c) return;
+    if ($('jinboxUrlInput')) $('jinboxUrlInput').value = c.url || '';
+    if ($('jinboxKeyInput')) $('jinboxKeyInput').placeholder = c.hasKey ? '•••••• saved — blank keeps it' : 'jbx_… (blank on same PC)';
+    if ($('jinboxEnabledToggle')) $('jinboxEnabledToggle').checked = !!c.enabled;
+    if ($('jinboxAutoSyncSelect')) $('jinboxAutoSyncSelect').value = String(c.autoSyncMinutes || 0);
+    const h = $('jinboxHeaderStatus'); if (h) { h.textContent = c.enabled ? 'enabled' : (c.hasKey ? 'configured' : ''); }
+    const l = $('jinboxLastSyncText');
+    if (l) l.textContent = c.lastSync ? ('Last sync ' + timeAgo(new Date(c.lastSync))) : '';
+  } catch (e) { console.error('[jinbox] loadConfig:', e); }
+}
+async function jinboxSave() {
+  const url = $('jinboxUrlInput').value.trim();
+  const apiKey = $('jinboxKeyInput').value.trim();
+  const cfg = { url };
+  if (apiKey) cfg.apiKey = apiKey; // blank = keep existing saved key
+  await window.api.jinboxSetConfig(cfg);
+  $('jinboxKeyInput').value = '';
+  _jinboxStatus('Saved ✓', 'ok'); toast('JInbox settings saved');
+  jinboxLoadConfig();
+}
+async function jinboxToggleEnabled(on) { await window.api.jinboxSetConfig({ enabled: !!on }); toast(on ? 'JInbox auto-sync on' : 'JInbox disabled'); jinboxLoadConfig(); }
+async function jinboxUpdateAutoSync(v) { await window.api.jinboxSetConfig({ autoSyncMinutes: parseInt(v, 10) || 0 }); toast((parseInt(v,10)||0) ? `Auto-sync every ${v} min` : 'Auto-sync off'); jinboxLoadConfig(); }
+async function jinboxTest() {
+  _jinboxStatus('Testing…');
+  const url = $('jinboxUrlInput').value.trim();
+  const apiKey = $('jinboxKeyInput').value.trim();
+  const r = await window.api.jinboxTest({ url, apiKey });
+  if (r && r.success) { _jinboxStatus('Connected — ' + (r.accounts || 0) + ' accounts ✓', 'ok'); toast('JInbox connection OK'); }
+  else { _jinboxStatus('Failed: ' + ((r && r.error) || 'unknown'), 'err'); toast((r && r.error) || 'JInbox test failed', 'error'); }
+}
+function jinboxSyncRecent() { return _jinboxRunSync(false); }
+function jinboxFullSync() { return _jinboxRunSync(true); }
+async function _jinboxRunSync(full) {
+  _jinboxStatus((full ? 'Full 30-day sync' : 'Syncing recent') + '… scanning mailboxes');
+  const r = await window.api.jinboxSync({ full });
+  if (r && r.success) {
+    _jinboxStatus(`Synced — ${r.saved} orders from ${r.fetched} emails · ${r.scanned} accounts${r.failed ? ', ' + r.failed + ' failed' : ''}`, 'ok');
+    toast(`JInbox: ${r.saved} orders synced`);
+    if (typeof loadData === 'function') loadData();
+    jinboxLoadConfig();
+  } else { _jinboxStatus('Sync failed: ' + ((r && r.error) || 'unknown'), 'err'); toast((r && r.error) || 'JInbox sync failed', 'error'); }
+}
+
 async function loadSettings() {
   loadDataMode();
   const info = await window.api.getLicenseInfo();
@@ -9727,10 +9841,14 @@ function computeOrderStatuses() {
 }
 
 function getStatsFor(list) {
-  const s = { confirmed: 0, cancelled: 0, declined: 0, shipped: 0, delivered: 0, total: 0, spent: 0 };
+  const s = { confirmed: 0, cancelled: 0, declined: 0, shipped: 0, delivered: 0, raffleWin: 0, total: 0, spent: 0 };
   list.forEach(o => {
     s.total++;
-    if (o.finalStatus === 'cancelled') {
+    if (o.finalStatus === 'raffle-win') {
+      // Raffle win = invite-to-purchase, not a placed order. Tracked separately so it
+      // never counts as a confirmed order, spend, or toward the stick rate.
+      s.raffleWin++;
+    } else if (o.finalStatus === 'cancelled') {
       s.cancelled++;
     } else if (o.finalStatus === 'declined') {
       // Declined orders (Discord/ACO) - don't count as confirmed
@@ -9744,8 +9862,8 @@ function getStatsFor(list) {
       if (o.finalStatus === 'delivered') s.delivered++;
     }
   });
-  // Rate excludes declined from total for stick rate calculation
-  const effectiveTotal = s.total - s.declined;
+  // Rate excludes declined and raffle wins from total for stick rate calculation
+  const effectiveTotal = s.total - s.declined - s.raffleWin;
   s.rate = effectiveTotal > 0 ? ((s.confirmed / effectiveTotal) * 100).toFixed(1) : 0;
   return s;
 }
@@ -13121,6 +13239,7 @@ function getItemStats(list, allOrders = null) {
 
   // Aggregate stats from the filtered list only
   list.forEach(o => {
+    if (o.finalStatus === 'raffle-win') return; // raffle wins aren't purchased items
     const orderImg = o.imageUrl || null;
     const isCancelled = o.finalStatus === 'cancelled' || o.finalStatus === 'declined';
 
@@ -13353,9 +13472,14 @@ function renderRetailerPage(retailer) {
         const hideShipDeliv = currentDataMode === 'discord';
         const shippedCount = hideShipDeliv ? '' : (dr.stats.shipped > 0 ? ` <span class="drop-count-shipped">\u{1F4E6}${dr.stats.shipped}</span>` : '');
         const deliveredCount = hideShipDeliv ? '' : (dr.stats.delivered > 0 ? ` <span class="drop-count-delivered">\u{1F3E0}${dr.stats.delivered}</span>` : '');
-        const effectiveCount = dr.orders.length - (dr.stats.declined || 0);
+        const raffleWinCount = dr.stats.raffleWin || 0;
+        const effectiveCount = dr.orders.length - (dr.stats.declined || 0) - raffleWinCount;
         const declinedBadge = dr.stats.declined > 0 ? ` <span class="drop-count-declined" style="color:var(--text-tertiary);font-size:11px">(${dr.stats.declined} decl)</span>` : '';
-        return `<div class="drop-card" data-drop-date="${dr.date}" onclick="openDropDetail('${retailer}','${dr.date}')"><div class="drop-header"><div class="drop-date">${formatDropDate(dr.date)}</div><div class="drop-label">${effectiveCount} order${effectiveCount!==1?'s':''}${declinedBadge}</div></div>${imgs}${fetchImgBtn}${itemPreview}${accountsLine}<div class="drop-counts"><span class="drop-count-confirmed">\u2713${dr.stats.confirmed}</span> <span class="drop-count-cancelled">\u2717${dr.stats.cancelled}</span>${shippedCount}${deliveredCount}</div><div class="drop-footer"><div class="drop-total">${effectiveCount > 0 ? dr.stats.rate + '% stick' : 'All declined'}</div><div class="drop-spent">$${dr.stats.spent.toFixed(2)}</div><button class="btn-resync" onclick="event.stopPropagation();resyncDrop('${retailer}','${dr.date}')" title="Resync this drop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 4v6h6"/><path d="M23 20v-6h-6"/><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/></svg></button><button class="btn-flex" onclick="event.stopPropagation();showFlexModal('${retailer}','${dr.date}')">Flex</button></div></div>`;
+        // Raffle win drop: ribbon badge in the header + a win pill in the counts row
+        const raffleRibbon = raffleWinCount > 0 ? `<span class="drop-badge-raffle" title="${raffleWinCount} raffle win${raffleWinCount !== 1 ? 's' : ''} in this drop \u2014 check out before the window closes">\u{1F3AF} ${raffleWinCount === 1 ? 'RAFFLE WIN' : raffleWinCount + ' RAFFLE WINS'}</span>` : '';
+        const labelText = effectiveCount > 0 ? `${effectiveCount} order${effectiveCount !== 1 ? 's' : ''}${declinedBadge}` : (raffleWinCount > 0 ? 'raffle' : `0 orders${declinedBadge}`);
+        const raffleWinPill = raffleWinCount > 0 ? ` <span class="drop-count-raffle">\u{1F3AF}${raffleWinCount}</span>` : '';
+        return `<div class="drop-card${raffleWinCount > 0 ? ' has-raffle-win' : ''}" data-drop-date="${dr.date}" onclick="openDropDetail('${retailer}','${dr.date}')"><div class="drop-header"><div class="drop-date">${formatDropDate(dr.date)}</div><div class="drop-label">${labelText}</div></div>${raffleRibbon}${imgs}${fetchImgBtn}${itemPreview}${accountsLine}<div class="drop-counts"><span class="drop-count-confirmed">\u2713${dr.stats.confirmed}</span> <span class="drop-count-cancelled">\u2717${dr.stats.cancelled}</span>${shippedCount}${deliveredCount}${raffleWinPill}</div><div class="drop-footer"><div class="drop-total">${effectiveCount > 0 ? dr.stats.rate + '% stick' : (raffleWinCount > 0 ? '\u{1F3AF} Raffle win' : 'All declined')}</div><div class="drop-spent">$${dr.stats.spent.toFixed(2)}</div><button class="btn-resync" onclick="event.stopPropagation();resyncDrop('${retailer}','${dr.date}')" title="Resync this drop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 4v6h6"/><path d="M23 20v-6h-6"/><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/></svg></button><button class="btn-flex" onclick="event.stopPropagation();showFlexModal('${retailer}','${dr.date}')">Flex</button></div></div>`;
       }).join('');
 
       $(`${pre}DropsGrid`).innerHTML = html;
@@ -13372,10 +13496,11 @@ function renderRetailerPage(retailer) {
     // Render drop detail header
     const dropData = drops.find(d => d.date === retailerViewDrop);
     const accountCount = new Set(displayOrders.map(o => o.email).filter(Boolean)).size;
-        const detailEffective = stats.total - (stats.declined || 0);
-    const detailEffectiveOrders = displayOrders.filter(o => o.finalStatus !== 'declined').length;
+        const detailEffective = stats.total - (stats.declined || 0) - (stats.raffleWin || 0);
+    const detailEffectiveOrders = displayOrders.filter(o => o.finalStatus !== 'declined' && o.finalStatus !== 'raffle-win').length;
     const detailDeclinedNote = stats.declined > 0 ? ` <span style="color:var(--text-tertiary);font-size:12px">(${stats.declined} declined)</span>` : '';
-    $(`${pre}DropHeader`).innerHTML = `<div class="drop-detail-date">${formatDropDate(retailerViewDrop)}</div><div class="drop-detail-meta">${detailEffectiveOrders} order${detailEffectiveOrders !== 1 ? 's' : ''}${detailDeclinedNote} \u00B7 ${accountCount} account${accountCount !== 1 ? 's' : ''}</div><div class="drop-detail-stats"><span class="drop-count-confirmed">\u2713${stats.confirmed}</span><span class="drop-count-cancelled">\u2717${stats.cancelled}</span>${currentDataMode !== 'discord' && (stats.shipped + stats.delivered > 0) ? `<span class="drop-count-shipped">\u{1F4E6}${stats.shipped + stats.delivered}</span>` : ''}<span>\u00B7 ${detailEffective > 0 ? ((stats.confirmed / detailEffective * 100).toFixed(0)) : 0}% stick</span><span>\u00B7 $${stats.spent.toFixed(2)}</span></div>`;
+    const detailRaffleRibbon = (stats.raffleWin || 0) > 0 ? `<span class="drop-badge-raffle" style="margin-left:8px" title="Raffle win \u2014 check out before the purchase window closes">\u{1F3AF} ${stats.raffleWin === 1 ? 'RAFFLE WIN' : stats.raffleWin + ' RAFFLE WINS'}</span>` : '';
+    $(`${pre}DropHeader`).innerHTML = `<div class="drop-detail-date">${formatDropDate(retailerViewDrop)}${detailRaffleRibbon}</div><div class="drop-detail-meta">${detailEffectiveOrders} order${detailEffectiveOrders !== 1 ? 's' : ''}${detailDeclinedNote} \u00B7 ${accountCount} account${accountCount !== 1 ? 's' : ''}</div><div class="drop-detail-stats"><span class="drop-count-confirmed">\u2713${stats.confirmed}</span><span class="drop-count-cancelled">\u2717${stats.cancelled}</span>${currentDataMode !== 'discord' && (stats.shipped + stats.delivered > 0) ? `<span class="drop-count-shipped">\u{1F4E6}${stats.shipped + stats.delivered}</span>` : ''}${(stats.raffleWin || 0) > 0 ? `<span class="drop-count-raffle">\u{1F3AF}${stats.raffleWin}</span>` : ''}<span>\u00B7 ${detailEffective > 0 ? ((stats.confirmed / detailEffective * 100).toFixed(0)) : 0}% stick</span><span>\u00B7 $${stats.spent.toFixed(2)}</span></div>`;
     $(`${pre}DropHeader`).style.display = 'block';
     $(`${pre}ItemsSubtitle`).textContent = `(${formatDropDate(retailerViewDrop)})`;
   } else {
@@ -13399,7 +13524,19 @@ function renderRetailerPage(retailer) {
   // Render items
   if (items.length === 0) {
     $(`${pre}ItemsGrid`).innerHTML = '';
-    $(`${pre}ItemsEmpty`).style.display = 'block';
+    const emptyEl = $(`${pre}ItemsEmpty`);
+    // Raffle-win-only drops have no product items — show a raffle-specific message instead of the generic sync prompt.
+    const hasRaffleWin = displayOrders.some(o => o.isRaffleWin || o.status === 'raffle-win' || o.finalStatus === 'raffle-win');
+    const titleEl = emptyEl.querySelector('.empty-title');
+    const textEl = emptyEl.querySelector('.empty-text');
+    if (hasRaffleWin) {
+      if (titleEl) titleEl.textContent = '\u{1F3AF} Raffle win';
+      if (textEl) textEl.textContent = 'This drop is a raffle win — an invite to purchase, not a product order. Check out before the window closes.';
+    } else {
+      if (titleEl) titleEl.textContent = 'No items';
+      if (textEl) textEl.textContent = 'Items will appear here after your first sync — each unique product gets its own card.';
+    }
+    emptyEl.style.display = 'block';
   } else {
     $(`${pre}ItemsEmpty`).style.display = 'none';
     // Store items in cache for click handler
@@ -13771,7 +13908,7 @@ function renderRetailerPage(retailer) {
         const kebabFlex = `<div class="order-kebab-item" onclick="event.stopPropagation();showFlexModal('${escapeHtml(retailer)}','','${escapeHtml(o.orderId)}');this.closest('.order-kebab-menu').classList.remove('show')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg> Flex to Discord</div>`;
         const kebabDelete = `<div class="order-kebab-item danger" onclick="event.stopPropagation();deleteOrder('${escapeHtml(retailer)}','${escapeHtml(o.orderId)}');this.closest('.order-kebab-menu').classList.remove('show')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg> Delete</div>`;
 
-        return `<div class="order-card ${o.finalStatus} ${isSelected ? 'bulk-selected' : ''}" data-oid="${escapeHtml(o.orderId)}">${checkboxHtml}<div class="order-main" onclick="toggleOrder('${escapeHtml(o.orderId)}')">${imgHtml}<div class="order-info"><div class="order-top"><span class="order-id">#${displayOrderId}${multicartBadge}${replacementBadge}${sourceBadge}</span><span class="order-status ${o.finalStatus}">${o.finalStatus}</span></div><div class="order-brief"><span class="order-amount">${(o.source === 'discord' && !o.amount) ? '<span style="color:var(--text-muted)">N/A</span>' : '$' + (o.amount||0).toFixed(2)}</span><span>${o.confirmedDate||o.date||''}</span><div class="order-kebab" onclick="event.stopPropagation()"><button class="order-kebab-btn" onclick="toggleKebabMenu(this)" title="More actions">\u22EF</button><div class="order-kebab-menu">${kebabCopyId}${kebabFlex}${kebabDelete}</div></div></div></div></div><div class="order-details">${itemDetailsHtml}<div class="order-detail-row"><span class="order-detail-label">Account</span><span class="order-detail-value" style="cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px" onclick="event.stopPropagation();editEmailNickname('${escapeHtml(o.email||'')}')" title="Click to set nickname">${displayEmailHtml}</span></div>${profileRow}${addressRow}${trackingRow}${etaRow}${cancelReasonRow}<div class="order-actions">${markDeliveredBtn}</div></div></div>`;
+        return `<div class="order-card ${o.finalStatus} ${isSelected ? 'bulk-selected' : ''}" data-oid="${escapeHtml(o.orderId)}">${checkboxHtml}<div class="order-main" onclick="toggleOrder('${escapeHtml(o.orderId)}')">${imgHtml}<div class="order-info"><div class="order-top"><span class="order-id">#${displayOrderId}${multicartBadge}${replacementBadge}${sourceBadge}</span><span class="order-status ${o.finalStatus}">${o.finalStatus === 'raffle-win' ? 'Raffle Win' : o.finalStatus}</span></div><div class="order-brief"><span class="order-amount">${(o.source === 'discord' && !o.amount) ? '<span style="color:var(--text-muted)">N/A</span>' : '$' + (o.amount||0).toFixed(2)}</span><span>${o.confirmedDate||o.date||''}</span><div class="order-kebab" onclick="event.stopPropagation()"><button class="order-kebab-btn" onclick="toggleKebabMenu(this)" title="More actions">\u22EF</button><div class="order-kebab-menu">${kebabCopyId}${kebabFlex}${kebabDelete}</div></div></div></div></div><div class="order-details">${itemDetailsHtml}<div class="order-detail-row"><span class="order-detail-label">Account</span><span class="order-detail-value" style="cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px" onclick="event.stopPropagation();editEmailNickname('${escapeHtml(o.email||'')}')" title="Click to set nickname">${displayEmailHtml}</span></div>${profileRow}${addressRow}${trackingRow}${etaRow}${cancelReasonRow}<div class="order-actions">${markDeliveredBtn}</div></div></div>`;
       }).join('');
       // Pagination info + "Load More" button
       if (hasMore) {
@@ -17710,7 +17847,7 @@ document.addEventListener('DOMContentLoaded', () => {
 const EXPORT_COLUMNS_KEY = 'solus-export-columns';
 const EXPORT_COLUMN_DEFAULTS = {
   date: true, email: true, retailer: true, orderId: true, item: true, qty: true, amount: true, perUnit: true,
-  tracking: false, carrier: false, trackingUrl: false, status: false, address: false, eta: false
+  tracking: false, carrier: false, trackingUrl: false, status: true, address: true, eta: false
 };
 
 const EXPORT_COLUMN_META = [

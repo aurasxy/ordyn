@@ -103,6 +103,10 @@ const telemetry = require('./telemetry');
 // Microsoft OAuth (Graph) — native Outlook sync, replaces broken IMAP basic-auth.
 const msoauth = require('./auth-msoauth');
 const graphMail = require('./mail-graph');
+// JInbox hub (self-hosted outlook inbox) — pull all accounts' mail via one HTTP call
+// instead of per-mailbox IMAP. Loaded defensively so a missing file never breaks boot.
+let jinboxMail = null;
+try { jinboxMail = require('./mail-jinbox'); } catch (e) { console.warn('[JInbox] integration not available:', e.message); }
 
 // ==================== SYNC LICENSE GATE ====================
 // Cache license validation so syncs don't re-check every time
@@ -2418,7 +2422,38 @@ function parseTargetEmail(parsed, accountEmail) {
   let html = parsed.html || parsed.textAsHtml || '';
   let text = parsed.text || '';
   const emailDate = toLocalDateString(parsed.date);
-  
+
+  // ===== RAFFLE WIN detection (invite-to-purchase, NOT an order) =====
+  // Target raffle win = subject "You were selected in the drawing!" (sender oe1.target.com).
+  // It carries NO 15-digit order number and no normal status, so it must be caught here,
+  // before the order-ID / status gates below would drop it. Emitted as a self-validating
+  // pseudo-order flagged isRaffleWin so the drops tab can surface a "Raffle Win" badge.
+  // Distinct from the entry confirmation "You're in the drawing" (that is just proof of entry).
+  // Skip Fwd:/Fw:/Re: customer-forwarded copies so a forwarded win isn't double-counted.
+  {
+    const subjForWin = subject || '';
+    const isForwarded = /^\s*(fwd?|re)\s*:/i.test(subjForWin);
+    // "selected ... in the drawing" — tolerant of punctuation/spacing; excludes the entry confirmation.
+    const isWin = /you\s+were\s+selected/i.test(subjForWin) && /in\s+the\s+drawing/i.test(subjForWin);
+    if (isWin && !isForwarded) {
+      const acct = (accountEmail || 'unknown').toLowerCase();
+      const winId = `twin-${acct}-${emailDate || 'nodate'}`;
+      console.log(`[TARGET] RAFFLE WIN detected: account=${accountEmail}, date=${emailDate}, subject="${subjForWin.substring(0, 80)}"`);
+      return {
+        orderId: winId,
+        email: accountEmail,
+        item: 'Raffle Win',
+        amount: 0,
+        date: emailDate,
+        status: 'raffle-win',
+        isRaffleWin: true,
+        retailer: 'target',
+        quantity: 1,
+        subject: subjForWin.substring(0, 100),
+      };
+    }
+  }
+
   // ===== CRITICAL: Remove recommendation sections =====
   // Target emails have "Take another look:" and other promo sections at the bottom
   // These contain OTHER products that are NOT part of the order
@@ -5874,7 +5909,7 @@ async function syncAccount(accountId, dateFrom, dateTo, resumeFromIds = null, re
                       seenKeys.add(key);
                       allOrders.push(order);
                       parsedAsOrder++;
-                      if (order.status === 'confirmed' || selfValidatingRetailers.has(order.retailer)) {
+                      if (order.status === 'confirmed' || order.isRaffleWin || selfValidatingRetailers.has(order.retailer)) {
                         confirmedOrderIds.add(`${order.retailer}-${order.orderId}`);
                       }
                       // Log every 50 orders found for visibility without spam
@@ -10533,6 +10568,90 @@ ipcMain.handle('parse-eml-file', async (_, emlContent, fileName) => {
     return { success: false, error: err.message };
   }
 });
+// ===== JInbox integration (self-hosted outlook inbox hub) =====
+// Pulls unified mail from a JInbox hub and runs it through SOLUS's existing retailer
+// parsers (getRetailer → parse<Retailer>Email → saveOrdersBatch). A server-managed
+// cursor ('solus') gives incremental "sync recent" without ever setting dates.
+function getJInboxConfig() {
+  const c = store.get('jinbox', {}) || {};
+  return {
+    url: c.url || 'http://127.0.0.1:8422',
+    apiKey: c.apiKey ? decryptPassword(c.apiKey) : '',
+    hasKey: !!c.apiKey,
+    enabled: !!c.enabled,
+    autoSyncMinutes: Number(c.autoSyncMinutes) || 0,
+    lastSync: c.lastSync || null,
+  };
+}
+function setJInboxConfig({ url, apiKey, enabled, autoSyncMinutes } = {}) {
+  const cur = store.get('jinbox', {}) || {};
+  if (url != null) cur.url = String(url).trim();
+  if (apiKey != null) cur.apiKey = apiKey ? encryptPassword(String(apiKey).trim()) : '';
+  if (enabled != null) cur.enabled = !!enabled;
+  if (autoSyncMinutes != null) cur.autoSyncMinutes = Math.max(0, Number(autoSyncMinutes) || 0);
+  store.set('jinbox', cur);
+  _applyJInboxAutoSync();
+  return getJInboxConfig();
+}
+async function syncFromJInbox({ full = false, days = 30 } = {}) {
+  if (!jinboxMail) return { success: false, error: 'JInbox integration not loaded' };
+  const cfg = getJInboxConfig();
+  if (!cfg.url) return { success: false, error: 'No JInbox URL configured' };
+  let res;
+  try {
+    res = await jinboxMail.fetchMail({ url: cfg.url, apiKey: cfg.apiKey, days, cursor: full ? null : 'solus', reset: !!full, html: true });
+  } catch (e) { return { success: false, error: e.message }; }
+  const orders = [];
+  let parsed = 0, skipped = 0;
+  for (const m of res.messages) {
+    try {
+      const from = (m.parsed.from && m.parsed.from.text) || '';
+      const subject = m.parsed.subject || '';
+      const content = m.parsed.html || m.parsed.text || '';
+      const retailer = getRetailer(from, subject, content);
+      if (!retailer) { skipped++; continue; }
+      let order = null;
+      switch (retailer) {
+        case 'walmart': order = parseWalmartEmail(m.parsed, m.account); break;
+        case 'target': order = parseTargetEmail(m.parsed, m.account); break;
+        case 'pokecenter': order = parsePokemonCenterEmail(m.parsed, m.account); break;
+        case 'samsclub': order = parseSamsClubEmail(m.parsed, m.account); break;
+        case 'costco': order = parseCostcoEmail(m.parsed, m.account); break;
+        case 'bestbuy': order = parseBestBuyEmail(m.parsed, m.account); break;
+      }
+      if (order) { order.source = 'email'; orders.push(order); parsed++; } else skipped++;
+    } catch (_) { skipped++; }
+  }
+  if (orders.length) saveOrdersBatch(orders);
+  const cur = store.get('jinbox', {}) || {};
+  cur.lastSync = new Date().toISOString();
+  store.set('jinbox', cur);
+  return { success: true, scanned: res.scanned, failed: res.failed, fetched: res.count, parsed, skipped, saved: orders.length, nextCursor: res.nextCursor, full: !!full };
+}
+let _jinboxAutoTimer = null, _jinboxAutoInFlight = false;
+function _applyJInboxAutoSync() {
+  if (_jinboxAutoTimer) { clearInterval(_jinboxAutoTimer); _jinboxAutoTimer = null; }
+  const cfg = getJInboxConfig();
+  if (!cfg.enabled || !cfg.autoSyncMinutes) return;
+  const ms = Math.max(5, cfg.autoSyncMinutes) * 60000;
+  _jinboxAutoTimer = setInterval(async () => {
+    if (_jinboxAutoInFlight) return;
+    _jinboxAutoInFlight = true;
+    try { await syncFromJInbox({ full: false }); } catch (_) {} finally { _jinboxAutoInFlight = false; }
+  }, ms);
+}
+ipcMain.handle('jinbox-get-config', () => getJInboxConfig());
+ipcMain.handle('jinbox-set-config', (_e, cfg) => setJInboxConfig(cfg || {}));
+ipcMain.handle('jinbox-test', async (_e, cfg) => {
+  if (!jinboxMail) return { success: false, error: 'JInbox integration not loaded' };
+  const saved = getJInboxConfig();
+  const url = (cfg && cfg.url != null) ? cfg.url : saved.url;
+  const apiKey = (cfg && cfg.apiKey != null && cfg.apiKey !== '') ? cfg.apiKey : saved.apiKey;
+  return jinboxMail.testConnection({ url, apiKey });
+});
+ipcMain.handle('jinbox-sync', (_e, opts) => syncFromJInbox(opts || {}));
+setTimeout(() => { try { _applyJInboxAutoSync(); } catch (_) {} }, 12000);
+
 ipcMain.handle('open-external', (_, url) => {
   if (url && url.startsWith('https://')) {
     shell.openExternal(url);
